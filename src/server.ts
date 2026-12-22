@@ -376,7 +376,9 @@ app.post("/api/payments/mock/charge", authenticate, requireRoles("customer"), as
   const rawBody = JSON.stringify(event);
   const timestamp = Math.floor(Date.now() / 1000).toString();
   const signature = createHmac("sha256", webhookSecret).update(`${timestamp}.${rawBody}`).digest("hex");
-  const response = await fetch(`${req.protocol}://${req.get("host")}/api/payments/webhook`, {
+  const localPort = req.socket.localPort;
+  if (!localPort) throw new HttpError(500, "MOCK_PROVIDER_UNAVAILABLE", "The mock provider cannot reach the local webhook endpoint.");
+  const response = await fetch(`http://127.0.0.1:${localPort}/api/payments/webhook`, {
     method: "POST",
     headers: { "content-type": "application/json", "X-Signature": `t=${timestamp},v1=${signature}` },
     body: rawBody,
@@ -537,28 +539,532 @@ app.post("/api/support/ask", authenticate, requireRoles("customer", "admin"), as
   });
 }));
 
+const openApiSchemaRef = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+const openApiJsonRequest = (schema: string, description?: string) => ({
+  required: true,
+  ...(description ? { description } : {}),
+  content: { "application/json": { schema: openApiSchemaRef(schema) } },
+});
+const openApiJsonResponse = (description: string, schema: string) => ({
+  description,
+  content: { "application/json": { schema: openApiSchemaRef(schema) } },
+});
+const openApiErrorCodes: Record<string, string> = {
+  "400": "InvalidRequest",
+  "401": "Unauthorized",
+  "403": "Forbidden",
+  "404": "NotFound",
+  "409": "Conflict",
+  "429": "RateLimited",
+  "500": "ServerError",
+  "502": "UpstreamFailure",
+};
+const openApiErrors = (...codes: string[]) => Object.fromEntries(
+  codes.map(code => [code, { $ref: `#/components/responses/${openApiErrorCodes[code]}` }]),
+);
+const openApiResponses = (
+  code: string,
+  description: string,
+  schema: string | undefined,
+  errorCodes: string[],
+) => ({
+  [code]: schema ? openApiJsonResponse(description, schema) : { description },
+  ...openApiErrors(...errorCodes),
+});
+const openApiPathParameter = (name: string, description: string) => ({
+  in: "path",
+  name,
+  required: true,
+  description,
+  schema: { type: "string", minLength: 1 },
+});
+const bearerSecurity = [{ bearerAuth: [] }];
+const commonErrors = ["400", "401", "403", "404", "409", "429", "500"];
+
 const openApi = {
   openapi: "3.0.3",
-  info: { title: "Tomato Live API", version: "1.0.0" },
+  info: {
+    title: "Tomato Live API",
+    version: "1.0.0",
+    description: "Order creation, payment-gated lifecycle, rider dispatch, live tracking, and grounded customer support.",
+  },
   servers: [{ url: "/" }],
+  tags: [
+    { name: "Health" },
+    { name: "Authentication" },
+    { name: "Actors" },
+    { name: "Orders" },
+    { name: "Riders" },
+    { name: "Payments" },
+    { name: "Operations" },
+    { name: "Support" },
+  ],
   components: {
     securitySchemes: { bearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" } },
-    schemas: { Error: { type: "object", properties: { error: { type: "object", properties: { code: { type: "string" }, message: { type: "string" } } } } } },
+    responses: {
+      InvalidRequest: { description: "The request is invalid.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      Unauthorized: { description: "Authentication is required or the supplied credentials are invalid.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      Forbidden: { description: "The authenticated actor is not allowed to perform this operation.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      NotFound: { description: "The requested resource was not found.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      Conflict: { description: "The request conflicts with the current resource state.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      RateLimited: { description: "The request rate limit was exceeded.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      ServerError: { description: "An unexpected server error occurred.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+      UpstreamFailure: { description: "A configured upstream provider failed.", content: { "application/json": { schema: openApiSchemaRef("ErrorResponse") } } },
+    },
+    schemas: {
+      ErrorResponse: {
+        type: "object",
+        required: ["error"],
+        properties: {
+          error: {
+            type: "object",
+            required: ["code", "message"],
+            properties: { code: { type: "string" }, message: { type: "string" } },
+          },
+        },
+      },
+      HealthResponse: {
+        type: "object",
+        required: ["status"],
+        properties: { status: { type: "string", enum: ["ok"] } },
+      },
+      Coordinates: {
+        type: "object",
+        required: ["lat", "lng"],
+        properties: {
+          lat: { type: "number", minimum: -90, maximum: 90 },
+          lng: { type: "number", minimum: -180, maximum: 180 },
+        },
+      },
+      Role: { type: "string", enum: ["customer", "restaurant", "rider", "admin"] },
+      OrderStatus: { type: "string", enum: ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
+      PaymentStatus: { type: "string", enum: ["pending", "succeeded"] },
+      DelayReason: {
+        type: "string",
+        enum: ["restaurant_acceptance_delay", "food_preparation_delay", "rider_assignment_delay", "delivery_delay", "no_significant_delay"],
+      },
+      RegisterRequest: {
+        type: "object",
+        required: ["email", "password"],
+        properties: {
+          email: { type: "string", format: "email", maxLength: 254 },
+          password: { type: "string", minLength: 10, maxLength: 128 },
+        },
+      },
+      LoginRequest: {
+        type: "object",
+        required: ["email", "password"],
+        properties: {
+          email: { type: "string", format: "email" },
+          password: { type: "string", minLength: 1 },
+        },
+      },
+      TokenResponse: {
+        type: "object",
+        required: ["id", "role", "token"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          role: openApiSchemaRef("Role"),
+          token: { type: "string", description: "Bearer JWT." },
+        },
+      },
+      AdminCreateActorRequest: {
+        type: "object",
+        required: ["role"],
+        description: "For riders, lat and lng must either both be supplied or both be omitted.",
+        properties: {
+          role: { type: "string", enum: ["restaurant", "rider", "customer"] },
+          email: { type: "string", format: "email" },
+          password: { type: "string", minLength: 10, maxLength: 128 },
+          capacity: { type: "integer", minimum: 1, maximum: 20 },
+          lat: { type: "number", minimum: -90, maximum: 90 },
+          lng: { type: "number", minimum: -180, maximum: 180 },
+        },
+      },
+      EvalActorsRequest: {
+        type: "object",
+        required: ["riders", "restaurants", "customers", "near"],
+        properties: {
+          riders: { type: "integer", minimum: 0, maximum: 500 },
+          restaurants: { type: "integer", minimum: 0, maximum: 100 },
+          customers: { type: "integer", minimum: 0, maximum: 500 },
+          near: openApiSchemaRef("Coordinates"),
+          rider_capacity: { type: "integer", minimum: 1, maximum: 20, default: 2 },
+        },
+      },
+      Actor: {
+        type: "object",
+        required: ["id", "token"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          token: { type: "string" },
+          capacity: { type: "integer", minimum: 1, maximum: 20 },
+        },
+      },
+      EvalActorsResponse: {
+        type: "object",
+        required: ["riders", "restaurants", "customers"],
+        properties: {
+          riders: { type: "array", items: openApiSchemaRef("Actor") },
+          restaurants: { type: "array", items: openApiSchemaRef("Actor") },
+          customers: { type: "array", items: openApiSchemaRef("Actor") },
+        },
+      },
+      OrderItemRequest: {
+        type: "object",
+        required: ["name", "quantity", "unit_price"],
+        properties: {
+          name: { type: "string", minLength: 1, maxLength: 200 },
+          quantity: { type: "integer", minimum: 1, maximum: 100 },
+          unit_price: { type: "integer", minimum: 0, maximum: 1000000000, description: "Price in the smallest currency unit." },
+        },
+      },
+      CreateOrderRequest: {
+        type: "object",
+        required: ["restaurant_id", "delivery_address", "items"],
+        properties: {
+          restaurant_id: { type: "string", minLength: 1 },
+          delivery_address: openApiSchemaRef("Coordinates"),
+          items: { type: "array", minItems: 1, maxItems: 100, items: openApiSchemaRef("OrderItemRequest") },
+        },
+      },
+      UpdateOrderStatusRequest: {
+        type: "object",
+        required: ["status"],
+        properties: {
+          status: { type: "string", enum: ["ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
+        },
+      },
+      OrderResponse: {
+        type: "object",
+        required: ["id", "status", "total", "payment_status", "restaurant_id", "customer_id", "rider_id", "rider_location", "eta_minutes", "created_at", "updated_at"],
+        properties: {
+          id: { type: "string", format: "uuid" },
+          status: openApiSchemaRef("OrderStatus"),
+          total: { type: "integer", description: "Order total in the smallest currency unit." },
+          payment_status: openApiSchemaRef("PaymentStatus"),
+          restaurant_id: { type: "string", format: "uuid" },
+          customer_id: { type: "string", format: "uuid" },
+          rider_id: { type: "string", format: "uuid", nullable: true },
+          rider_location: {
+            type: "object",
+            nullable: true,
+            required: ["lat", "lng"],
+            properties: { lat: { type: "number" }, lng: { type: "number" } },
+          },
+          eta_minutes: { type: "integer", nullable: true, minimum: 1 },
+          created_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
+          updated_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
+        },
+      },
+      RiderLocationRequest: { allOf: [openApiSchemaRef("Coordinates")] },
+      RiderOffersResponse: {
+        type: "object",
+        required: ["offers"],
+        properties: {
+          offers: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["offer_id", "order_id"],
+              properties: {
+                offer_id: { type: "string", format: "uuid" },
+                order_id: { type: "string", format: "uuid" },
+              },
+            },
+          },
+        },
+      },
+      PaymentWebhookRequest: {
+        type: "object",
+        required: ["id", "type", "data"],
+        properties: {
+          id: { type: "string", minLength: 1 },
+          type: { type: "string", enum: ["payment.succeeded"] },
+          data: {
+            type: "object",
+            required: ["order_id", "amount"],
+            properties: {
+              order_id: { type: "string" },
+              amount: { type: "integer", minimum: 0 },
+            },
+          },
+        },
+      },
+      PaymentWebhookResponse: {
+        type: "object",
+        required: ["received"],
+        properties: { received: { type: "boolean", enum: [true] } },
+      },
+      MockChargeRequest: {
+        type: "object",
+        required: ["order_id"],
+        properties: { order_id: { type: "string", minLength: 1 } },
+      },
+      MockChargeResponse: {
+        type: "object",
+        required: ["received", "provider"],
+        properties: {
+          received: { type: "boolean", enum: [true] },
+          provider: { type: "string", enum: ["mock"] },
+        },
+      },
+      OpsDelaysResponse: {
+        type: "object",
+        required: ["orders"],
+        properties: {
+          orders: {
+            type: "array",
+            items: {
+              type: "object",
+              required: ["id", "status", "delay_reason", "age_minutes"],
+              properties: {
+                id: { type: "string", format: "uuid" },
+                status: { type: "string", enum: ["PLACED", "ACCEPTED", "READY", "PICKED_UP"] },
+                delay_reason: openApiSchemaRef("DelayReason"),
+                age_minutes: { type: "integer", minimum: 0 },
+              },
+            },
+          },
+        },
+      },
+      SupportAskRequest: {
+        type: "object",
+        required: ["question"],
+        properties: {
+          question: { type: "string", minLength: 1, maxLength: 1000 },
+          order_id: { type: "string", minLength: 1 },
+        },
+      },
+      SupportAskResponse: {
+        type: "object",
+        required: ["answer", "order_id", "status", "support_mode"],
+        properties: {
+          answer: { type: "string" },
+          order_id: { type: "string", format: "uuid" },
+          status: openApiSchemaRef("OrderStatus"),
+          support_mode: { type: "string", enum: ["ai_tool_call", "grounded_offline"] },
+          delay_reason: openApiSchemaRef("DelayReason"),
+        },
+      },
+      OrderStatusEventPayload: {
+        type: "object",
+        required: ["status"],
+        properties: { status: openApiSchemaRef("OrderStatus") },
+      },
+      RiderLocationEventPayload: {
+        type: "object",
+        required: ["lat", "lng", "recorded_at", "eta_minutes"],
+        properties: {
+          lat: { type: "number", minimum: -90, maximum: 90 },
+          lng: { type: "number", minimum: -180, maximum: 180 },
+          recorded_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
+          eta_minutes: { type: "integer", nullable: true, minimum: 1 },
+        },
+      },
+      RiderAssignedEventPayload: {
+        type: "object",
+        required: ["rider_id", "offer_id"],
+        properties: {
+          rider_id: { type: "string", format: "uuid" },
+          offer_id: { type: "string", format: "uuid" },
+        },
+      },
+      PaymentSucceededEventPayload: {
+        type: "object",
+        required: ["amount"],
+        properties: { amount: { type: "integer", minimum: 0 } },
+      },
+      TrackingEvent: {
+        type: "object",
+        required: ["event", "data"],
+        description: "Decoded view of an SSE frame: event is the SSE event name and data is parsed from its JSON data field.",
+        properties: {
+          event: { type: "string", enum: ["snapshot", "order.status", "rider.location", "rider.assigned", "payment.succeeded"] },
+          data: {
+            oneOf: [
+              openApiSchemaRef("OrderResponse"),
+              openApiSchemaRef("OrderStatusEventPayload"),
+              openApiSchemaRef("RiderLocationEventPayload"),
+              openApiSchemaRef("RiderAssignedEventPayload"),
+              openApiSchemaRef("PaymentSucceededEventPayload"),
+            ],
+          },
+        },
+      },
+    },
   },
   paths: {
-    "/api/auth/register": { post: { summary: "Register a customer", responses: { "201": { description: "Customer and JWT" } } } },
-    "/api/auth/login": { post: { summary: "Log in", responses: { "200": { description: "JWT" } } } },
-    "/api/orders": { post: { summary: "Create an idempotent order", security: [{ bearerAuth: [] }], parameters: [{ in: "header", name: "Idempotency-Key", required: true, schema: { type: "string" } }], responses: { "201": { description: "Created order" } } } },
-    "/api/orders/{id}": { get: { summary: "Get order", security: [{ bearerAuth: [] }], responses: { "200": { description: "Order" } } } },
-    "/api/orders/{id}/status": { post: { summary: "Advance an order", security: [{ bearerAuth: [] }], responses: { "200": { description: "Updated order" } } } },
-    "/api/orders/{id}/track": { get: { summary: "Subscribe to order updates via SSE", security: [{ bearerAuth: [] }], responses: { "200": { description: "Server-sent events" } } } },
-    "/api/riders/{id}/location": { post: { summary: "Update rider location", security: [{ bearerAuth: [] }], responses: { "204": { description: "Location saved" } } } },
-    "/api/riders/{id}/offers": { get: { summary: "List active rider offers", security: [{ bearerAuth: [] }], responses: { "200": { description: "Offers" } } } },
-    "/api/riders/{id}/offers/{offerId}/accept": { post: { summary: "Accept a rider offer", security: [{ bearerAuth: [] }], responses: { "200": { description: "Assigned order" } } } },
-    "/api/payments/webhook": { post: { summary: "Verify and process payment provider event", responses: { "200": { description: "Event received" } } } },
-    "/api/payments/mock/charge": { post: { summary: "Run the local mock payment provider", security: [{ bearerAuth: [] }], responses: { "200": { description: "Signed webhook delivered" } } } },
-    "/api/admin/ops/delays": { get: { summary: "Classify active order delays for operations", security: [{ bearerAuth: [] }], responses: { "200": { description: "Delay classification for active orders" } } } },
-    "/api/support/ask": { post: { summary: "Ask grounded order support", security: [{ bearerAuth: [] }], responses: { "200": { description: "Grounded support answer" } } } },
+    "/health": {
+      get: {
+        tags: ["Health"],
+        summary: "Check API health",
+        responses: {
+          "200": openApiJsonResponse("The API is healthy.", "HealthResponse"),
+          ...openApiErrors("500"),
+        },
+      },
+    },
+    "/api/auth/register": {
+      post: {
+        tags: ["Authentication"],
+        summary: "Register a customer",
+        requestBody: openApiJsonRequest("RegisterRequest"),
+        responses: openApiResponses("201", "Customer account and bearer token created.", "TokenResponse", ["400", "409", "429", "500"]),
+      },
+    },
+    "/api/auth/login": {
+      post: {
+        tags: ["Authentication"],
+        summary: "Log in and receive a bearer token",
+        requestBody: openApiJsonRequest("LoginRequest"),
+        responses: openApiResponses("200", "Authenticated user and bearer token.", "TokenResponse", ["400", "401", "429", "500"]),
+      },
+    },
+    "/api/admin/actors": {
+      post: {
+        tags: ["Actors"],
+        summary: "Create a user actor",
+        security: bearerSecurity,
+        requestBody: openApiJsonRequest("AdminCreateActorRequest"),
+        responses: openApiResponses("201", "Actor and bearer token created.", "TokenResponse", commonErrors),
+      },
+    },
+    "/api/eval/actors": {
+      post: {
+        tags: ["Actors"],
+        summary: "Create evaluation actors (only when ENABLE_EVAL_ACTORS=true)",
+        requestBody: openApiJsonRequest("EvalActorsRequest"),
+        responses: openApiResponses("201", "Evaluation actors and tokens created.", "EvalActorsResponse", ["400", "404", "429", "500"]),
+      },
+    },
+    "/api/orders": {
+      post: {
+        tags: ["Orders"],
+        summary: "Create an idempotent order",
+        security: bearerSecurity,
+        parameters: [{
+          in: "header",
+          name: "Idempotency-Key",
+          required: true,
+          description: "A customer-scoped key of at most 200 characters. Reusing it returns the existing order.",
+          schema: { type: "string", minLength: 1, maxLength: 200 },
+        }],
+        requestBody: openApiJsonRequest("CreateOrderRequest"),
+        responses: {
+          "200": openApiJsonResponse("Existing order returned for a repeated idempotency key.", "OrderResponse"),
+          ...openApiResponses("201", "New order created.", "OrderResponse", commonErrors),
+        },
+      },
+    },
+    "/api/orders/{id}": {
+      parameters: [openApiPathParameter("id", "Order ID.")],
+      get: {
+        tags: ["Orders"],
+        summary: "Get an order visible to the authenticated actor",
+        security: bearerSecurity,
+        responses: openApiResponses("200", "Order details.", "OrderResponse", commonErrors),
+      },
+    },
+    "/api/orders/{id}/status": {
+      parameters: [openApiPathParameter("id", "Order ID.")],
+      post: {
+        tags: ["Orders"],
+        summary: "Advance an order through a legal state transition",
+        description: "Acceptance is payment-gated. Restaurants accept/prepare; only the assigned rider may pick up or deliver; customers may cancel only unpaid orders before acceptance.",
+        security: bearerSecurity,
+        requestBody: openApiJsonRequest("UpdateOrderStatusRequest"),
+        responses: openApiResponses("200", "Updated order.", "OrderResponse", commonErrors),
+      },
+    },
+    "/api/orders/{id}/track": {
+      parameters: [openApiPathParameter("id", "Order ID.")],
+      get: {
+        tags: ["Orders"],
+        summary: "Subscribe to a snapshot and live order updates via SSE",
+        security: bearerSecurity,
+        responses: {
+          "200": {
+            description: "Server-sent events. Each frame has an event name and JSON data; the first event is snapshot. Decoded event payloads are described by TrackingEvent.",
+            content: { "text/event-stream": { schema: { type: "string", description: "SSE frames carrying the event/data described by #/components/schemas/TrackingEvent." } } },
+          },
+          ...openApiErrors(...commonErrors),
+        },
+      },
+    },
+    "/api/riders/{id}/location": {
+      parameters: [openApiPathParameter("id", "Rider ID; must match the authenticated rider.")],
+      post: {
+        tags: ["Riders"],
+        summary: "Update the authenticated rider's location",
+        security: bearerSecurity,
+        requestBody: openApiJsonRequest("RiderLocationRequest"),
+        responses: openApiResponses("204", "Location saved; no response body.", undefined, commonErrors),
+      },
+    },
+    "/api/riders/{id}/offers": {
+      parameters: [openApiPathParameter("id", "Rider ID.")],
+      get: {
+        tags: ["Riders"],
+        summary: "List active offers for a rider",
+        security: bearerSecurity,
+        responses: openApiResponses("200", "Active offers.", "RiderOffersResponse", commonErrors),
+      },
+    },
+    "/api/riders/{id}/offers/{offerId}/accept": {
+      parameters: [
+        openApiPathParameter("id", "Rider ID; must match the authenticated rider."),
+        openApiPathParameter("offerId", "Offer ID."),
+      ],
+      post: {
+        tags: ["Riders"],
+        summary: "Accept an active offer",
+        description: "An accepted offer may contain a batch of orders; all orders in the offer are assigned atomically. The response is the primary order.",
+        security: bearerSecurity,
+        responses: openApiResponses("200", "Primary assigned order.", "OrderResponse", commonErrors),
+      },
+    },
+    "/api/payments/webhook": {
+      post: {
+        tags: ["Payments"],
+        summary: "Verify and process a signed payment provider event",
+        parameters: [{
+          in: "header",
+          name: "X-Signature",
+          required: true,
+          description: 'Signature format: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>.',
+          schema: { type: "string", pattern: "^t=\\d+,v1=[a-f0-9]{64}$" },
+        }],
+        requestBody: openApiJsonRequest("PaymentWebhookRequest"),
+        responses: openApiResponses("200", "Payment event processed.", "PaymentWebhookResponse", ["400", "401", "404", "409", "429", "500"]),
+      },
+    },
+    "/api/payments/mock/charge": {
+      post: {
+        tags: ["Payments"],
+        summary: "Run the local mock payment provider (only when ENABLE_MOCK_PAYMENTS=true)",
+        security: bearerSecurity,
+        requestBody: openApiJsonRequest("MockChargeRequest"),
+        responses: openApiResponses("200", "Mock payment processed through the signed webhook.", "MockChargeResponse", commonErrors),
+      },
+    },
+    "/api/admin/ops/delays": {
+      get: {
+        tags: ["Operations"],
+        summary: "Classify active order delays for operations",
+        security: bearerSecurity,
+        responses: openApiResponses("200", "Delay classifications.", "OpsDelaysResponse", commonErrors),
+      },
+    },
+    "/api/support/ask": {
+      post: {
+        tags: ["Support"],
+        summary: "Ask a grounded order support question",
+        security: bearerSecurity,
+        requestBody: openApiJsonRequest("SupportAskRequest"),
+        responses: openApiResponses("200", "Answer grounded in the selected order's data.", "SupportAskResponse", commonErrors),
+      },
+    },
   },
 };
 app.get("/openapi.json", (_req, res) => res.json(openApi));

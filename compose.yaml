@@ -40,7 +40,7 @@ services:
       ENABLE_MOCK_PAYMENTS: ${ENABLE_MOCK_PAYMENTS:-false}
       ENABLE_ORDER_BATCHING: ${ENABLE_ORDER_BATCHING:-true}
     ports:
-      - "3000:3000"
+      - "${HOST_PORT:-3000}:3000"
     depends_on:
       db:
         condition: service_healthy

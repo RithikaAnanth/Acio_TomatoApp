@@ -43,18 +43,22 @@ The API listens on port `3000`; set `PORT` to change it. SQLite is the default w
 3. Build and start the application and its dependencies:
 
    ```powershell
+   # Optional: use another host port if 3000 is already in use.
+   # $env:HOST_PORT = "3001"
    docker compose up --build -d
    docker compose ps
    docker compose logs -f app
    ```
 
-   Compose starts the app, a PostGIS-enabled PostgreSQL database, and Redis. PostgreSQL schema migrations run automatically on application startup. The database and Redis data are stored in named Docker volumes.
+   Compose starts the app, a PostGIS-enabled PostgreSQL database, and Redis. PostgreSQL schema migrations run automatically on application startup. The database and Redis data are stored in named Docker volumes. The app listens on container port 3000; `HOST_PORT` selects its host port and defaults to 3000.
 
 4. Check health and open the API docs:
 
    ```powershell
-   Invoke-RestMethod http://localhost:3000/health
-   Start-Process http://localhost:3000/docs
+   $hostPort = if ($env:HOST_PORT) { $env:HOST_PORT } else { "3000" }
+   $apiBase = "http://localhost:$hostPort"
+   Invoke-RestMethod "$apiBase/health"
+   Start-Process "$apiBase/docs"
    ```
 
 5. To stop the services while retaining data:
@@ -72,10 +76,13 @@ Set `SUPPORT_AI_API_KEY`, `SUPPORT_AI_BASE_URL`, and `SUPPORT_AI_MODEL` in `.env
 ## Step-by-step API smoke test (PowerShell)
 
 Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true`.
+Set `$env:HOST_PORT` to the Compose host port if you selected one; the following examples derive the URL from it.
 
 1. Create test actors:
 
    ```powershell
+   $hostPort = if ($env:HOST_PORT) { $env:HOST_PORT } else { "3000" }
+   $apiBase = "http://localhost:$hostPort"
    $actorBody = @{
      riders = 2
      restaurants = 1
@@ -85,7 +92,7 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
    } | ConvertTo-Json -Depth 4
 
    $actors = Invoke-RestMethod `
-     -Uri http://localhost:3000/api/eval/actors `
+     -Uri "$apiBase/api/eval/actors" `
      -Method Post -ContentType "application/json" -Body $actorBody
    $customerToken = $actors.customers[0].token
    $restaurantToken = $actors.restaurants[0].token
@@ -102,7 +109,7 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
    } | ConvertTo-Json -Depth 5
 
    $order = Invoke-RestMethod `
-     -Uri http://localhost:3000/api/orders `
+     -Uri "$apiBase/api/orders" `
      -Method Post `
      -Headers @{ Authorization = "Bearer $customerToken"; "Idempotency-Key" = "manual-check-001" } `
      -ContentType "application/json" -Body $orderBody
@@ -113,7 +120,7 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
 
    ```powershell
    Invoke-RestMethod `
-     -Uri http://localhost:3000/api/payments/mock/charge `
+     -Uri "$apiBase/api/payments/mock/charge" `
      -Method Post -Headers @{ Authorization = "Bearer $customerToken" } `
      -ContentType "application/json" -Body (@{ order_id = $order.id } | ConvertTo-Json)
    ```
@@ -124,9 +131,9 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
 
    ```powershell
    $restaurantHeaders = @{ Authorization = "Bearer $restaurantToken" }
-   Invoke-RestMethod -Uri "http://localhost:3000/api/orders/$($order.id)/status" `
+   Invoke-RestMethod -Uri "$apiBase/api/orders/$($order.id)/status" `
      -Method Post -Headers $restaurantHeaders -ContentType "application/json" -Body '{"status":"ACCEPTED"}'
-   Invoke-RestMethod -Uri "http://localhost:3000/api/orders/$($order.id)/status" `
+   Invoke-RestMethod -Uri "$apiBase/api/orders/$($order.id)/status" `
      -Method Post -Headers $restaurantHeaders -ContentType "application/json" -Body '{"status":"READY"}'
    ```
 
@@ -135,12 +142,12 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
    ```powershell
    $riderId = $actors.riders[0].id
    $riderHeaders = @{ Authorization = "Bearer $riderToken" }
-   Invoke-RestMethod -Uri "http://localhost:3000/api/riders/$riderId/location" `
+   Invoke-RestMethod -Uri "$apiBase/api/riders/$riderId/location" `
      -Method Post -Headers $riderHeaders -ContentType "application/json" `
      -Body '{"lat":40.71,"lng":-74.01}'
-   $offers = Invoke-RestMethod -Uri "http://localhost:3000/api/riders/$riderId/offers" -Headers $riderHeaders
+   $offers = Invoke-RestMethod -Uri "$apiBase/api/riders/$riderId/offers" -Headers $riderHeaders
    $offer = $offers.offers | Where-Object { $_.order_id -eq $order.id } | Select-Object -First 1
-   Invoke-RestMethod -Uri "http://localhost:3000/api/riders/$riderId/offers/$($offer.offer_id)/accept" `
+   Invoke-RestMethod -Uri "$apiBase/api/riders/$riderId/offers/$($offer.offer_id)/accept" `
      -Method Post -Headers $riderHeaders
    ```
 
@@ -149,9 +156,9 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
 6. Read the order and ask grounded support:
 
    ```powershell
-   Invoke-RestMethod -Uri "http://localhost:3000/api/orders/$($order.id)" `
+   Invoke-RestMethod -Uri "$apiBase/api/orders/$($order.id)" `
      -Headers @{ Authorization = "Bearer $customerToken" }
-   Invoke-RestMethod -Uri http://localhost:3000/api/support/ask `
+   Invoke-RestMethod -Uri "$apiBase/api/support/ask" `
      -Method Post -Headers @{ Authorization = "Bearer $customerToken" } `
      -ContentType "application/json" `
      -Body (@{ question = "Where is my order?"; order_id = $order.id } | ConvertTo-Json)
@@ -160,7 +167,7 @@ Run this with the local or Compose server available and `ENABLE_EVAL_ACTORS=true
    Operations can call `GET /api/admin/ops/delays` with an admin JWT to see delay classifications for active orders. For SSE, run:
 
    ```powershell
-   curl.exe -N -H "Authorization: Bearer $customerToken" "http://localhost:3000/api/orders/$($order.id)/track"
+   curl.exe -N -H "Authorization: Bearer $customerToken" "$apiBase/api/orders/$($order.id)/track"
    ```
 
 ## Test, build, and simulator
@@ -189,7 +196,7 @@ Optional simulator environment variables: `ORDERS`, `RIDERS`, `CUSTOMERS`, `CONC
 
 | Module | Responsibility | Brief coverage |
 |---|---|---|
-| [src/server.ts](./src/server.ts) | HTTP routes, actor provisioning, order state machine, signed/mock payments, support tool orchestration, SSE endpoint, OpenAPI `/docs`, startup/shutdown. | M1, M2, M5–M7 and evaluation hooks |
+| [src/server.ts](./src/server.ts) | HTTP routes, actor provisioning, order state machine, signed/mock payments, support tool orchestration, SSE endpoint, OpenAPI `/docs` with request/response and event schemas, startup/shutdown. | M1, M2, M5–M7 and evaluation hooks |
 | [src/http.ts](./src/http.ts) | JWT signing/verification, role guards, and the common error envelope. | M1 |
 | [src/db.ts](./src/db.ts) | SQLite local adapter and asynchronous query/transaction layer; PostgreSQL connection pool, migrations, transaction context, and rider location persistence. | M2–M4, M6 |
 | [src/migrations.ts](./src/migrations.ts) | Versioned PostGIS schema, spatial index, durable dispatch tables, and one-pending-offer constraints. | M3, M4, M6 |

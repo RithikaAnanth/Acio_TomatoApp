@@ -355,3 +355,84 @@ test("configured support model selects a server-side tool while the response sta
     await new Promise<void>((resolve, reject) => modelServer.close(error => error ? reject(error) : resolve()));
   }
 });
+
+test("OpenAPI documents request bodies, success responses, and the shared error envelope", async () => {
+  type OpenApiOperation = {
+    requestBody?: { content?: Record<string, { schema?: { $ref?: string } }> };
+    parameters?: Array<{ schema?: { pattern?: string } }>;
+    responses?: Record<string, { $ref?: string; content?: Record<string, { schema?: { $ref?: string } }> }>;
+  };
+  type OpenApiDocument = {
+    components: {
+      schemas: Record<string, unknown>;
+      responses: Record<string, { content?: Record<string, { schema?: { $ref?: string } }> }>;
+    };
+    paths: Record<string, Partial<Record<"get" | "post", OpenApiOperation>>>;
+  };
+
+  const response = await request("/openapi.json");
+  assert.equal(response.status, 200);
+  const document = await response.json() as OpenApiDocument;
+  assert.ok(document.components.schemas.CreateOrderRequest);
+  assert.ok(document.components.schemas.OrderResponse);
+  assert.ok(document.components.schemas.EvalActorsResponse);
+  assert.ok(document.components.schemas.ErrorResponse);
+  assert.ok(document.components.schemas.TrackingEvent);
+
+  const createOrder = document.paths["/api/orders"]?.post;
+  assert.equal(
+    createOrder?.requestBody?.content?.["application/json"]?.schema?.$ref,
+    "#/components/schemas/CreateOrderRequest",
+  );
+  assert.equal(
+    createOrder?.responses?.["201"]?.content?.["application/json"]?.schema?.$ref,
+    "#/components/schemas/OrderResponse",
+  );
+  assert.equal(createOrder?.responses?.["400"]?.$ref, "#/components/responses/InvalidRequest");
+  assert.equal(
+    document.components.responses.InvalidRequest.content?.["application/json"]?.schema?.$ref,
+    "#/components/schemas/ErrorResponse",
+  );
+  assert.equal(
+    document.paths["/api/payments/webhook"]?.post?.parameters?.[0]?.schema?.pattern,
+    "^t=\\d+,v1=[a-f0-9]{64}$",
+  );
+  assert.ok(document.paths["/api/orders/{id}/track"]?.get);
+});
+
+test("mock payment delivery reaches the webhook through the API listener", async () => {
+  const actorsResponse = await request("/api/eval/actors", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ riders: 0, restaurants: 1, customers: 1, near: { lat: 40.71, lng: -74.01 }, rider_capacity: 2 }),
+  });
+  const actors = await actorsResponse.json() as {
+    restaurants: Array<{ id: string }>;
+    customers: Array<{ id: string; token: string }>;
+  };
+  const customer = actors.customers[0];
+  const orderResponse = await request("/api/orders", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${customer.token}`,
+      "content-type": "application/json",
+      "Idempotency-Key": "mock-payment-listener-test",
+    },
+    body: JSON.stringify({
+      restaurant_id: actors.restaurants[0].id,
+      delivery_address: { lat: 40.72, lng: -74.01 },
+      items: [{ name: "Test", quantity: 1, unit_price: 500 }],
+    }),
+  });
+  const order = await orderResponse.json() as { id: string };
+  const charge = await request("/api/payments/mock/charge", {
+    method: "POST",
+    headers: { authorization: `Bearer ${customer.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ order_id: order.id }),
+  });
+  assert.equal(charge.status, 200);
+  const orderResult = await request(`/api/orders/${order.id}`, {
+    headers: { authorization: `Bearer ${customer.token}` },
+  });
+  assert.equal((await orderResult.json() as { payment_status: string }).payment_status, "succeeded");
+});
