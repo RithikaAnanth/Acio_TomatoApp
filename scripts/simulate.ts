@@ -1,0 +1,289 @@
+import { createHmac, randomUUID } from "node:crypto";
+
+type Actor = { id: string; token: string };
+type Actors = { riders: Actor[]; restaurants: Actor[]; customers: Actor[] };
+type Order = { id: string; total: number };
+
+const MAX_ERRORS_TO_PRINT = 20;
+
+class Semaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>(resolve => this.waiters.push(resolve));
+    } else {
+      this.active++;
+    }
+    try {
+      return await operation();
+    } finally {
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+}
+
+function positiveInt(name: string, value: string | undefined, fallback: number, max: number): number {
+  const parsed = value === undefined ? fallback : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) {
+    throw new Error(`${name} must be an integer from 1 to ${max}; received ${JSON.stringify(value)}.`);
+  }
+  return parsed;
+}
+
+function readConfig() {
+  const baseUrl = process.env.BASE_URL ?? "http://127.0.0.1:3000";
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(baseUrl);
+  } catch {
+    throw new Error(`BASE_URL must be a valid HTTP(S) URL; received ${JSON.stringify(baseUrl)}.`);
+  }
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    throw new Error("BASE_URL must use HTTP or HTTPS.");
+  }
+
+  const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    throw new Error("PAYMENT_WEBHOOK_SECRET is required and must match the API server's webhook secret.");
+  }
+
+  const orders = positiveInt("ORDERS", process.env.ORDERS, 200, 500);
+  return {
+    baseUrl: parsedUrl.origin,
+    webhookSecret,
+    orders,
+    riders: positiveInt("RIDERS", process.env.RIDERS, 100, 500),
+    customers: positiveInt("CUSTOMERS", process.env.CUSTOMERS, orders, 500),
+    concurrency: positiveInt("CONCURRENCY", process.env.CONCURRENCY, 4, 20),
+    pingIntervalMs: positiveInt("PING_INTERVAL_MS", process.env.PING_INTERVAL_MS, 5_000, 300_000),
+  };
+}
+
+const stats = { requests: 0, succeeded: 0, failed: 0, errors: 0, completedOrders: 0, failedOrders: 0 };
+const errorDetails: string[] = [];
+
+function recordError(context: string, error: unknown): void {
+  stats.errors++;
+  if (errorDetails.length < MAX_ERRORS_TO_PRINT) {
+    const message = error instanceof Error ? error.message : String(error);
+    errorDetails.push(`${context}: ${message}`);
+  }
+}
+
+function responseMessage(body: unknown): string | undefined {
+  if (!body || typeof body !== "object") return undefined;
+  const value = body as { error?: { code?: unknown; message?: unknown } | string; message?: unknown };
+  if (typeof value.error === "string") return value.error;
+  if (value.error && typeof value.error === "object") {
+    const code = typeof value.error.code === "string" ? value.error.code : undefined;
+    const message = typeof value.error.message === "string" ? value.error.message : undefined;
+    if (code && message) return `${code}: ${message}`;
+    if (message || code) return message ?? code;
+  }
+  return typeof value.message === "string" ? value.message : undefined;
+}
+
+async function main(): Promise<void> {
+  const startedAt = Date.now();
+  let config: ReturnType<typeof readConfig> | undefined;
+  let requests: Semaphore | undefined;
+  let stopping = false;
+  let interrupted = false;
+  let wakePinger: (() => void) | undefined;
+  let pingLoop: Promise<void> | undefined;
+  let locationTick = 0;
+  let center = { lat: 40.7128, lng: -74.006 };
+  let riders: Actor[] = [];
+
+  const stop = () => {
+    interrupted = true;
+    stopping = true;
+    wakePinger?.();
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+
+  const callApi = async <T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    token?: string,
+    rawBody?: string,
+    extraHeaders: Record<string, string> = {},
+  ): Promise<T> => {
+    if (!config || !requests) throw new Error("API client was not initialized.");
+    const headers: Record<string, string> = { ...extraHeaders };
+    if (body !== undefined || rawBody !== undefined) headers["content-type"] = "application/json";
+    if (token) headers.authorization = `Bearer ${token}`;
+    return requests.run(async () => {
+      stats.requests++;
+      let response: Response;
+      try {
+        response = await fetch(new URL(path, `${config!.baseUrl}/`), {
+          method,
+          headers,
+          body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
+        });
+      } catch (error) {
+        stats.failed++;
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`${method} ${path} could not reach the server: ${detail}`);
+      }
+
+      const text = await response.text();
+      let data: unknown;
+      if (text) {
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = text;
+        }
+      }
+      if (!response.ok) {
+        stats.failed++;
+        const detail = responseMessage(data) ?? (typeof data === "string" ? data.slice(0, 300) : response.statusText);
+        throw new Error(`${method} ${path} returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+      }
+      stats.succeeded++;
+      return data as T;
+    });
+  };
+
+  const pingRiders = async (): Promise<void> => {
+    const tick = locationTick++;
+    const width = Math.max(1, riders.length);
+    await Promise.all(Array.from({ length: Math.min(config!.concurrency, width) }, async (_, worker) => {
+      for (let index = worker; index < width; index += Math.min(config!.concurrency, width)) {
+        const angle = tick * 0.31 + index * 0.17;
+        const location = {
+          lat: center.lat + Math.sin(angle) * 0.001,
+          lng: center.lng + Math.cos(angle) * 0.001,
+        };
+        try {
+          await callApi("POST", `/api/riders/${encodeURIComponent(riders[index].id)}/location`, location, riders[index].token);
+        } catch (error) {
+          recordError(`rider location ${index + 1}`, error);
+        }
+      }
+    }));
+  };
+
+  try {
+    config = readConfig();
+    requests = new Semaphore(config.concurrency);
+    console.log(`Tomato Live simulation → ${config.baseUrl}`);
+    console.log(`Orders: ${config.orders}; riders: ${config.riders}; customers: ${config.customers}; concurrency: ${config.concurrency}`);
+
+    const actorResult = await callApi<Actors>("POST", "/api/eval/actors", {
+      riders: config.riders,
+      restaurants: 1,
+      customers: config.customers,
+      near: center,
+      rider_capacity: 2,
+    });
+    const restaurant = actorResult.restaurants?.[0];
+    riders = actorResult.riders ?? [];
+    const customers = actorResult.customers ?? [];
+    if (!restaurant?.id || !restaurant.token || riders.length !== config.riders || customers.length !== config.customers) {
+      throw new Error("POST /api/eval/actors returned an incomplete actor list.");
+    }
+
+    await pingRiders();
+    pingLoop = (async () => {
+      while (!stopping) {
+        await new Promise<void>(resolve => {
+          const timer = setTimeout(() => {
+            wakePinger = undefined;
+            resolve();
+          }, config!.pingIntervalMs);
+          wakePinger = () => {
+            clearTimeout(timer);
+            wakePinger = undefined;
+            resolve();
+          };
+        });
+        if (!stopping) await pingRiders();
+      }
+    })();
+
+    const runId = randomUUID();
+    let nextOrder = 0;
+    const workerCount = Math.min(config.concurrency, config.orders);
+    const orderWorker = async () => {
+      while (!stopping) {
+        const index = nextOrder++;
+        if (index >= config!.orders) return;
+        try {
+          const customer = customers[index % customers.length];
+          const order = await callApi<Order>("POST", "/api/orders", {
+            restaurant_id: restaurant.id,
+            delivery_address: { lat: center.lat + 0.01, lng: center.lng + 0.01 },
+            items: [{ name: `Simulation meal ${index + 1}`, quantity: 1, unit_price: 2500 }],
+          }, customer.token, undefined, { "Idempotency-Key": `tomato-sim-${runId}-${index + 1}` });
+          if (!order?.id || !Number.isSafeInteger(order.total)) {
+            throw new Error("Order creation returned no order ID or a non-integer total.");
+          }
+
+          const event = {
+            id: `tomato-sim-${runId}-${index + 1}`,
+            type: "payment.succeeded",
+            data: { order_id: order.id, amount: order.total },
+          };
+          const rawBody = JSON.stringify(event);
+          const timestamp = Math.floor(Date.now() / 1000).toString();
+          const signature = createHmac("sha256", config!.webhookSecret)
+            .update(`${timestamp}.${rawBody}`)
+            .digest("hex");
+          await callApi("POST", "/api/payments/webhook", undefined, undefined, rawBody, {
+            "X-Signature": `t=${timestamp},v1=${signature}`,
+          });
+
+          const restaurantToken = restaurant.token;
+          await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "ACCEPTED" }, restaurantToken);
+          await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "READY" }, restaurantToken);
+          stats.completedOrders++;
+        } catch (error) {
+          stats.failedOrders++;
+          recordError(`order ${index + 1}`, error);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => orderWorker()));
+  } catch (error) {
+    recordError("setup", error);
+  } finally {
+    stopping = true;
+    wakePinger?.();
+    await pingLoop;
+    process.removeListener("SIGINT", stop);
+    process.removeListener("SIGTERM", stop);
+  }
+
+  const seconds = ((Date.now() - startedAt) / 1000).toFixed(2);
+  console.log("\nSimulation summary");
+  console.log(`Orders completed: ${stats.completedOrders}${config ? ` / ${config.orders}` : ""}; failed workflows: ${stats.failedOrders}`);
+  console.log(`Requests: ${stats.requests} attempted, ${stats.succeeded} successful, ${stats.failed} failed; errors: ${stats.errors}`);
+  console.log(`Duration: ${seconds}s`);
+  if (errorDetails.length) {
+    console.error("Errors:");
+    for (const detail of errorDetails) console.error(`- ${detail}`);
+    if (stats.errors > errorDetails.length) {
+      console.error(`- …and ${stats.errors - errorDetails.length} more error(s).`);
+    }
+  }
+  if (interrupted) {
+    console.error("Simulation interrupted; in-flight requests were allowed to finish.");
+    process.exitCode = 130;
+  } else if (stats.errors > 0) {
+    process.exitCode = 1;
+  }
+}
+
+void main();
