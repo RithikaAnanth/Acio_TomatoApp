@@ -95,4 +95,10 @@ export const postgresMigrations = [{
     CREATE UNIQUE INDEX offer_orders_one_pending_per_order
       ON offer_orders(order_id) WHERE status='pending';
   `,
+}, {
+  version: "003_dispatch_expiry_indexes",
+  sql: `
+    CREATE INDEX IF NOT EXISTS offers_pending_expiry
+      ON offers(expires_at) WHERE status='pending';
+  `,
 }] as const;

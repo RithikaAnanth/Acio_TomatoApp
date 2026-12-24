@@ -170,6 +170,7 @@ export const db = (() => {
     );
     CREATE TABLE IF NOT EXISTS order_items (order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE, name TEXT NOT NULL, quantity INTEGER NOT NULL, unit_price INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS orders_rider_status ON orders(rider_id,status);
+    CREATE INDEX IF NOT EXISTS orders_dispatch_candidates ON orders(restaurant_id,status) WHERE rider_id IS NULL;
     CREATE TABLE IF NOT EXISTS idempotency_keys (customer_id TEXT NOT NULL REFERENCES users(id), key TEXT NOT NULL, order_id TEXT NOT NULL REFERENCES orders(id), PRIMARY KEY (customer_id,key));
     CREATE TABLE IF NOT EXISTS dispatch_jobs (order_id TEXT PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE, available_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS offers (
@@ -185,6 +186,7 @@ export const db = (() => {
     );
     CREATE INDEX IF NOT EXISTS offers_rider_status ON offers(rider_id,status);
     CREATE INDEX IF NOT EXISTS offers_order_status ON offers(order_id,status);
+    CREATE INDEX IF NOT EXISTS offers_pending_expiry ON offers(expires_at) WHERE status='pending';
     CREATE UNIQUE INDEX IF NOT EXISTS offers_one_pending_per_rider ON offers(rider_id) WHERE status='pending';
     CREATE TABLE IF NOT EXISTS payments (event_id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES orders(id), amount INTEGER NOT NULL, received_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS order_events (id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE, type TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -223,7 +225,23 @@ export const databaseReady: Promise<void> = (async () => {
     ...(process.env.DATABASE_SSL === "true" ? { ssl: { rejectUnauthorized: process.env.DATABASE_SSL_REJECT_UNAUTHORIZED !== "false" } } : {}),
   })!;
   pool = activePool;
-  const migrationClient = await activePool.connect();
+  const startupRetries = Number(process.env.DATABASE_STARTUP_RETRIES ?? 10);
+  if (!Number.isInteger(startupRetries) || startupRetries < 1 || startupRetries > 60) {
+    throw new Error("DATABASE_STARTUP_RETRIES must be an integer between 1 and 60.");
+  }
+  let migrationClient: Awaited<ReturnType<typeof activePool.connect>> | undefined;
+  for (let attempt = 1; attempt <= startupRetries; attempt++) {
+    try {
+      migrationClient = await activePool.connect();
+      break;
+    } catch (error) {
+      if (attempt === startupRetries) throw error;
+      const delayMs = Math.min(2_000, 200 * 2 ** (attempt - 1));
+      console.warn(`PostgreSQL is not accepting connections yet; retrying in ${delayMs} ms (${attempt}/${startupRetries - 1}).`);
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+  if (!migrationClient) throw new Error("PostgreSQL connection retries completed without a client.");
   try {
     await migrationClient.query("SELECT pg_advisory_lock(731942605)");
     await migrationClient.query("CREATE EXTENSION IF NOT EXISTS postgis");

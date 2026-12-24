@@ -875,16 +875,35 @@ const openApi = {
         required: ["amount"],
         properties: { amount: { type: "integer", minimum: 0 } },
       },
+      OfferCreatedEventPayload: {
+        type: "object",
+        required: ["offer_id", "rider_id", "order_ids", "expires_at", "surge_multiplier", "dispatch_latency_ms"],
+        properties: {
+          offer_id: { type: "string", format: "uuid" },
+          rider_id: { type: "string", format: "uuid" },
+          order_ids: { type: "array", items: { type: "string", format: "uuid" } },
+          expires_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
+          surge_multiplier: { type: "number", minimum: 1, maximum: 2 },
+          dispatch_latency_ms: { type: "integer", minimum: 0, description: "Milliseconds from READY state to rider offer creation." },
+        },
+      },
+      OfferExpiredEventPayload: {
+        type: "object",
+        required: ["offer_id"],
+        properties: { offer_id: { type: "string", format: "uuid" } },
+      },
       TrackingEvent: {
         type: "object",
         required: ["event", "data"],
         description: "Decoded view of an SSE frame: event is the SSE event name and data is parsed from its JSON data field.",
         properties: {
-          event: { type: "string", enum: ["snapshot", "order.status", "rider.location", "rider.assigned", "payment.succeeded"] },
+          event: { type: "string", enum: ["snapshot", "order.status", "offer.created", "offer.expired", "rider.location", "rider.assigned", "payment.succeeded"] },
           data: {
             oneOf: [
               openApiSchemaRef("OrderResponse"),
               openApiSchemaRef("OrderStatusEventPayload"),
+              openApiSchemaRef("OfferCreatedEventPayload"),
+              openApiSchemaRef("OfferExpiredEventPayload"),
               openApiSchemaRef("RiderLocationEventPayload"),
               openApiSchemaRef("RiderAssignedEventPayload"),
               openApiSchemaRef("PaymentSucceededEventPayload"),

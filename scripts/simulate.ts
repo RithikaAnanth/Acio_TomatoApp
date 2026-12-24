@@ -36,6 +36,12 @@ function positiveInt(name: string, value: string | undefined, fallback: number, 
   return parsed;
 }
 
+function percentile(values: number[], fraction: number): number | undefined {
+  if (values.length === 0) return undefined;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * fraction) - 1)];
+}
+
 function readConfig() {
   const baseUrl = process.env.BASE_URL ?? "http://127.0.0.1:3000";
   let parsedUrl: URL;
@@ -53,20 +59,26 @@ function readConfig() {
     throw new Error("PAYMENT_WEBHOOK_SECRET is required and must match the API server's webhook secret.");
   }
 
-  const orders = positiveInt("ORDERS", process.env.ORDERS, 200, 500);
+  const orders = positiveInt("ORDERS", process.env.ORDERS, 200, 50_000);
+  const ordersPerSecond = process.env.ORDERS_PER_SECOND === undefined
+    ? undefined
+    : positiveInt("ORDERS_PER_SECOND", process.env.ORDERS_PER_SECOND, 1, 100);
   return {
     baseUrl: parsedUrl.origin,
     webhookSecret,
     orders,
     riders: positiveInt("RIDERS", process.env.RIDERS, 100, 500),
-    customers: positiveInt("CUSTOMERS", process.env.CUSTOMERS, orders, 500),
+    customers: positiveInt("CUSTOMERS", process.env.CUSTOMERS, Math.min(orders, 500), 500),
     concurrency: positiveInt("CONCURRENCY", process.env.CONCURRENCY, 4, 20),
     pingIntervalMs: positiveInt("PING_INTERVAL_MS", process.env.PING_INTERVAL_MS, 5_000, 300_000),
+    ordersPerSecond,
   };
 }
 
 const stats = { requests: 0, succeeded: 0, failed: 0, errors: 0, completedOrders: 0, failedOrders: 0 };
 const errorDetails: string[] = [];
+const requestDurations: number[] = [];
+const orderDurations: number[] = [];
 
 function recordError(context: string, error: unknown): void {
   stats.errors++;
@@ -122,36 +134,41 @@ async function main(): Promise<void> {
     if (body !== undefined || rawBody !== undefined) headers["content-type"] = "application/json";
     if (token) headers.authorization = `Bearer ${token}`;
     return requests.run(async () => {
+      const requestStartedAt = Date.now();
       stats.requests++;
-      let response: Response;
       try {
-        response = await fetch(new URL(path, `${config!.baseUrl}/`), {
-          method,
-          headers,
-          body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
-        });
-      } catch (error) {
-        stats.failed++;
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new Error(`${method} ${path} could not reach the server: ${detail}`);
-      }
-
-      const text = await response.text();
-      let data: unknown;
-      if (text) {
+        let response: Response;
         try {
-          data = JSON.parse(text);
-        } catch {
-          data = text;
+          response = await fetch(new URL(path, `${config!.baseUrl}/`), {
+            method,
+            headers,
+            body: rawBody ?? (body === undefined ? undefined : JSON.stringify(body)),
+          });
+        } catch (error) {
+          stats.failed++;
+          const detail = error instanceof Error ? error.message : String(error);
+          throw new Error(`${method} ${path} could not reach the server: ${detail}`);
         }
+
+        const text = await response.text();
+        let data: unknown;
+        if (text) {
+          try {
+            data = JSON.parse(text);
+          } catch {
+            data = text;
+          }
+        }
+        if (!response.ok) {
+          stats.failed++;
+          const detail = responseMessage(data) ?? (typeof data === "string" ? data.slice(0, 300) : response.statusText);
+          throw new Error(`${method} ${path} returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+        }
+        stats.succeeded++;
+        return data as T;
+      } finally {
+        requestDurations.push(Date.now() - requestStartedAt);
       }
-      if (!response.ok) {
-        stats.failed++;
-        const detail = responseMessage(data) ?? (typeof data === "string" ? data.slice(0, 300) : response.statusText);
-        throw new Error(`${method} ${path} returned HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
-      }
-      stats.succeeded++;
-      return data as T;
     });
   };
 
@@ -179,6 +196,7 @@ async function main(): Promise<void> {
     requests = new Semaphore(config.concurrency);
     console.log(`Tomato Live simulation → ${config.baseUrl}`);
     console.log(`Orders: ${config.orders}; riders: ${config.riders}; customers: ${config.customers}; concurrency: ${config.concurrency}`);
+    if (config.ordersPerSecond) console.log(`Target order creation rate: ${config.ordersPerSecond}/second`);
 
     const actorResult = await callApi<Actors>("POST", "/api/eval/actors", {
       riders: config.riders,
@@ -215,10 +233,17 @@ async function main(): Promise<void> {
     const runId = randomUUID();
     let nextOrder = 0;
     const workerCount = Math.min(config.concurrency, config.orders);
+    const workloadStartedAt = Date.now();
     const orderWorker = async () => {
       while (!stopping) {
         const index = nextOrder++;
         if (index >= config!.orders) return;
+        if (config!.ordersPerSecond) {
+          const scheduledAt = workloadStartedAt + index * 1000 / config!.ordersPerSecond;
+          const waitMs = scheduledAt - Date.now();
+          if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+        }
+        const orderStartedAt = Date.now();
         try {
           const customer = customers[index % customers.length];
           const order = await callApi<Order>("POST", "/api/orders", {
@@ -248,6 +273,7 @@ async function main(): Promise<void> {
           await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "ACCEPTED" }, restaurantToken);
           await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "READY" }, restaurantToken);
           stats.completedOrders++;
+          orderDurations.push(Date.now() - orderStartedAt);
         } catch (error) {
           stats.failedOrders++;
           recordError(`order ${index + 1}`, error);
@@ -271,6 +297,12 @@ async function main(): Promise<void> {
   console.log(`Orders completed: ${stats.completedOrders}${config ? ` / ${config.orders}` : ""}; failed workflows: ${stats.failedOrders}`);
   console.log(`Requests: ${stats.requests} attempted, ${stats.succeeded} successful, ${stats.failed} failed; errors: ${stats.errors}`);
   console.log(`Duration: ${seconds}s`);
+  if (config && stats.completedOrders) {
+    const durationSeconds = (Date.now() - startedAt) / 1000;
+    console.log(`Completed workflow rate: ${(stats.completedOrders / durationSeconds).toFixed(2)} orders/second`);
+    console.log(`Successful workflow latency: p50 ${percentile(orderDurations, 0.5)}ms; p95 ${percentile(orderDurations, 0.95)}ms`);
+    console.log(`API request latency: p50 ${percentile(requestDurations, 0.5)}ms; p95 ${percentile(requestDurations, 0.95)}ms`);
+  }
   if (errorDetails.length) {
     console.error("Errors:");
     for (const detail of errorDetails) console.error(`- ${detail}`);

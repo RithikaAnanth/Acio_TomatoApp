@@ -378,6 +378,7 @@ test("OpenAPI documents request bodies, success responses, and the shared error 
   assert.ok(document.components.schemas.EvalActorsResponse);
   assert.ok(document.components.schemas.ErrorResponse);
   assert.ok(document.components.schemas.TrackingEvent);
+  assert.ok(document.components.schemas.OfferCreatedEventPayload);
 
   const createOrder = document.paths["/api/orders"]?.post;
   assert.equal(
@@ -435,4 +436,112 @@ test("mock payment delivery reaches the webhook through the API listener", async
     headers: { authorization: `Bearer ${customer.token}` },
   });
   assert.equal((await orderResult.json() as { payment_status: string }).payment_status, "succeeded");
+});
+
+test("dispatch selects the closest eligible rider before using load as a tie-breaker", async () => {
+  const actorsResponse = await request("/api/eval/actors", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ riders: 2, restaurants: 1, customers: 1, near: { lat: 35.68, lng: 139.69 }, rider_capacity: 2 }),
+  });
+  const actors = await actorsResponse.json() as {
+    riders: Array<{ id: string; token: string }>;
+    restaurants: Array<{ id: string; token: string }>;
+    customers: Array<{ id: string; token: string }>;
+  };
+  const closest = actors.riders[0];
+  const farther = actors.riders[1];
+  const customer = actors.customers[0];
+  const restaurant = actors.restaurants[0];
+  const customerHeaders = { authorization: `Bearer ${customer.token}`, "content-type": "application/json" };
+  const restaurantHeaders = { authorization: `Bearer ${restaurant.token}`, "content-type": "application/json" };
+  for (const [rider, lat] of [[closest, 35.6805], [farther, 35.685]] as const) {
+    const location = await request(`/api/riders/${rider.id}/location`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${rider.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ lat, lng: 139.69 }),
+    });
+    assert.equal(location.status, 204);
+  }
+
+  const createReadyOrder = async (key: string) => {
+    const created = await request("/api/orders", {
+      method: "POST",
+      headers: { ...customerHeaders, "Idempotency-Key": key },
+      body: JSON.stringify({
+        restaurant_id: restaurant.id,
+        delivery_address: { lat: 35.69, lng: 139.69 },
+        items: [{ name: "Nearest rider test", quantity: 1, unit_price: 1000 }],
+      }),
+    });
+    assert.equal(created.status, 201);
+    const order = await created.json() as { id: string; total: number };
+    const event = { id: `nearest-${key}`, type: "payment.succeeded", data: { order_id: order.id, amount: order.total } };
+    const rawBody = JSON.stringify(event);
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const signature = createHmac("sha256", "whsec_aiopen_r2_test").update(`${timestamp}.${rawBody}`).digest("hex");
+    const payment = await request("/api/payments/webhook", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Signature": `t=${timestamp},v1=${signature}` },
+      body: rawBody,
+    });
+    assert.equal(payment.status, 200);
+    for (const status of ["ACCEPTED", "READY"]) {
+      const changed = await request(`/api/orders/${order.id}/status`, {
+        method: "POST",
+        headers: restaurantHeaders,
+        body: JSON.stringify({ status }),
+      });
+      assert.equal(changed.status, 200);
+    }
+    return order.id;
+  };
+  const nextOfferFor = async (orderId: string) => {
+    for (let attempt = 0; attempt < 60; attempt++) {
+      for (const rider of [closest, farther]) {
+        const response = await request(`/api/riders/${rider.id}/offers`, {
+          headers: { authorization: `Bearer ${rider.token}` },
+        });
+        const body = await response.json() as { offers: Array<{ offer_id: string; order_id: string }> };
+        const offer = body.offers.find(candidate => candidate.order_id === orderId);
+        if (offer) return { rider, offer };
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const orderState = database.prepare("SELECT id,status,rider_id,restaurant_id FROM orders WHERE id=?").get(orderId);
+    const jobState = database.prepare("SELECT * FROM dispatch_jobs WHERE order_id=?").get(orderId);
+    const riderState = database.prepare(`
+      SELECT id,lat,lng,capacity,last_seen_at,
+        (SELECT COUNT(*) FROM orders o WHERE o.rider_id=users.id AND o.status IN ('READY','PICKED_UP')) AS load
+      FROM users WHERE id IN (?,?)
+    `).all(closest.id, farther.id);
+    const offerState = database.prepare("SELECT id,rider_id,status,expires_at FROM offers WHERE order_id=?").all(orderId);
+    const assignedState = database.prepare("SELECT id,status,rider_id FROM orders WHERE rider_id IN (?,?)").all(closest.id, farther.id);
+    throw new Error(`No rider offer was created for order ${orderId}; order=${JSON.stringify(orderState)} job=${JSON.stringify(jobState)} offers=${JSON.stringify(offerState)} assigned=${JSON.stringify(assignedState)} riders=${JSON.stringify(riderState)}.`);
+  };
+  const acceptOffer = async (rider: typeof closest, offerId: string) => {
+    const accepted = await request(`/api/riders/${rider.id}/offers/${offerId}/accept`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${rider.token}` },
+    });
+    assert.equal(accepted.status, 200);
+  };
+
+  const firstOrderId = await createReadyOrder("nearest-first");
+  const first = await nextOfferFor(firstOrderId);
+  assert.equal(first.rider.id, closest.id);
+  await acceptOffer(first.rider, first.offer.offer_id);
+
+  const secondOrderId = await createReadyOrder("nearest-second");
+  const second = await nextOfferFor(secondOrderId);
+  assert.equal(second.rider.id, closest.id);
+
+  const storedEvent = database.prepare(
+    "SELECT payload FROM order_events WHERE order_id=? AND type='offer.created' ORDER BY id DESC LIMIT 1",
+  ).get(secondOrderId) as { payload: string } | undefined;
+  assert.ok(storedEvent);
+  const payload = JSON.parse(storedEvent.payload) as { dispatch_latency_ms: number };
+  assert.ok(Number.isFinite(payload.dispatch_latency_ms));
+  assert.ok(payload.dispatch_latency_ms >= 0);
+  assert.ok(payload.dispatch_latency_ms < 5_000, `Dispatch took ${payload.dispatch_latency_ms} ms.`);
 });

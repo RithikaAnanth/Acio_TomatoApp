@@ -182,15 +182,21 @@ npm audit
 
 The integration tests use a fresh temporary SQLite database and cover payment gating and forgery/replay rejection, idempotency, illegal transitions, concurrent offer acceptance, rider capacity, timeout/reassignment, live SSE tracking, batching, rate limiting, and the OpenAI-compatible tool-call adapter using a local mock endpoint.
 
-The simulator requires a running server with `ENABLE_EVAL_ACTORS=true` and the same webhook secret. Defaults are 200 orders, 100 moving riders, and 200 customers:
+The simulator requires a running server with `ENABLE_EVAL_ACTORS=true` and the same webhook secret. Defaults are 200 orders, 100 moving riders, and 200 customers. It supports up to 50,000 order workflows, reports request and workflow p50/p95 latency, and can pace arrivals with `ORDERS_PER_SECOND`:
 
 ```powershell
 $env:BASE_URL = "http://localhost:3000"
 $env:PAYMENT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
+$env:ORDERS = "50000"
+$env:ORDERS_PER_SECOND = "1"
+$env:RIDERS = "100"
+$env:CUSTOMERS = "500"
 npm run simulate
 ```
 
-Optional simulator environment variables: `ORDERS`, `RIDERS`, `CUSTOMERS`, `CONCURRENCY`, and `PING_INTERVAL_MS`. The simulator reports request/order success and failures and exits nonzero if any workflow failed.
+`ORDERS_PER_SECOND=1` exercises an arrival rate above the 50,000/day average of 0.58 orders/second; that full 50,000-order run takes about 13.9 hours. Use a smaller `ORDERS` count for a shorter smoke/soak test. Optional simulator environment variables: `ORDERS`, `ORDERS_PER_SECOND`, `RIDERS`, `CUSTOMERS`, `CONCURRENCY`, and `PING_INTERVAL_MS`. The simulator reports request/order success and failures and exits nonzero if any workflow failed. It exercises creation, payment, and restaurant-ready processing; riders are location-pinged but do not automatically accept every generated offer.
+
+The PostgreSQL dispatch worker uses `DISPATCH_WORKERS` independent queue consumers (default 4; allowed 1–32), claims jobs with `SKIP LOCKED`, and polls every 100 ms. Tune worker count alongside `DATABASE_POOL_SIZE` and the database instance size; the worker setting is not a substitute for measuring production peak traffic.
 
 ## Modules and requirement coverage
 
@@ -200,7 +206,7 @@ Optional simulator environment variables: `ORDERS`, `RIDERS`, `CUSTOMERS`, `CONC
 | [src/http.ts](./src/http.ts) | JWT signing/verification, role guards, and the common error envelope. | M1 |
 | [src/db.ts](./src/db.ts) | SQLite local adapter and asynchronous query/transaction layer; PostgreSQL connection pool, migrations, transaction context, and rider location persistence. | M2–M4, M6 |
 | [src/migrations.ts](./src/migrations.ts) | Versioned PostGIS schema, spatial index, durable dispatch tables, and one-pending-offer constraints. | M3, M4, M6 |
-| [src/dispatch.ts](./src/dispatch.ts) | Background durable queue worker, `SKIP LOCKED` claims in PostgreSQL, spatial nearest-rider selection, offer timeout/retry, capacity checks, batching, and surge-aware scoring. | M4; batching and surge bonuses |
+| [src/dispatch.ts](./src/dispatch.ts) | Background durable queue worker, configurable concurrent `SKIP LOCKED` claims in PostgreSQL, nearest-eligible-rider selection, offer timeout/retry, capacity checks, batching, and dispatch-latency events. | M4; batching and surge bonuses |
 | [src/tracking.ts](./src/tracking.ts) | Persisted order events, SSE subscription helpers, distance/ETA calculations, and post-commit event publication. | M5 |
 | [src/redis.ts](./src/redis.ts) | Cross-instance order-event fanout and shared Redis rate-limit counters; in-memory event/rate-limit path for local SQLite development. | M5; rate limiting bonus |
 | [src/rate-limit.ts](./src/rate-limit.ts) | API, login/register, and rider-location rate-limit middleware. | Rate limiting bonus |
@@ -213,15 +219,15 @@ Optional simulator environment variables: `ORDERS`, `RIDERS`, `CUSTOMERS`, `CONC
 - **M1 — Implemented:** customer, restaurant, rider, and admin JWT roles, validation, and common errors. `ADMIN_EMAIL`/`ADMIN_PASSWORD` bootstrap an admin on startup.
 - **M2 — Implemented:** legal transitions, cancellation rules, idempotent order creation, and payment-gated acceptance.
 - **M3 — Implemented:** current rider location in SQLite R*Tree or PostGIS, indexed nearby lookup, and 60-second offline cutoff.
-- **M4 — Implemented:** asynchronous durable dispatch, nearest available rider offers, 30-second expiration/reassignment, capacity checks, and transactional single assignment. PostgreSQL workers use `FOR UPDATE SKIP LOCKED`; unique pending-offer indexes backstop races.
+- **M4 — Implemented:** asynchronous durable dispatch, nearest eligible rider offers (load is only a distance-tie-breaker), 30-second expiration/reassignment, capacity checks, and transactional single assignment. PostgreSQL workers use configurable concurrent `FOR UPDATE SKIP LOCKED` consumers; unique pending-offer indexes backstop races. `offer.created` tracking events include milliseconds elapsed from READY to offer creation.
 - **M5 — Implemented:** SSE snapshot and live status/location/payment/assignment events across instances through Redis. ETA is an approximate straight-line estimate, not a road-routing ETA.
 - **M6 — Implemented:** signed raw-body webhook verification, timestamp/event replay protection, amount validation, and a local mock provider that calls the webhook.
 - **M7 — Implemented with an optional model:** an OpenAI-compatible model selects an allowed support tool; the server executes it and composes the final answer from real order state. Without a model key, grounded offline intent selection is used. Delay classification is deterministic and also available to operations.
-- **G1/G2 — Implemented:** race/behavior integration tests and a 200-order/100-rider simulator. The simulator has not been run as a sustained benchmark in this environment.
-- **Bonuses — Implemented:** max-two-order batching for the same restaurant when delivery points are within 2 km and rider capacity allows it; load-aware surge scoring with a reported multiplier capped at 2x; rate limiting.
+- **G1/G2 — Implemented:** race/behavior integration tests and a configurable simulator that supports 50,000 workflows, arrival pacing, moving riders, and latency summaries. A 50,000-order run is intentionally an explicit long-duration soak, not a quick test.
+- **Bonuses — Implemented:** max-two-order batching for the same restaurant when delivery points are within 2 km and rider capacity allows it; load-aware surge tie-breaking (nearest distance remains the primary choice) with a reported multiplier capped at 2x; rate limiting.
 
 ### Deployment and verification notes
 
 SQLite mode is for local development and single-process testing. For multiple app instances, use the Compose PostgreSQL/PostGIS + Redis mode so orders, offers, durable jobs, and event fanout are shared. Do not deploy multiple instances against independent SQLite files.
 
-The TypeScript build and SQLite integration suite can be checked locally without Docker. The Docker daemon was unavailable in the implementation environment, so the PostGIS/Redis Compose stack and full 200-order/100-rider load have **not** been live-run here. Start Docker Desktop before following the Compose steps above. Replace all placeholder passwords/secrets before any non-local deployment, disable evaluation/mock endpoints in production, and keep `.env` out of version control.
+The TypeScript build and SQLite integration suite can be checked locally without Docker. For capacity claims, run the paced simulator against an isolated/staging PostgreSQL/PostGIS + Redis deployment with production-like CPU, memory, pool, rider, and peak-arrival settings; do not treat a short local run as a 50,000-order/day guarantee. Replace all placeholder passwords/secrets before any non-local deployment, disable evaluation/mock endpoints in production, and keep `.env` out of version control.
