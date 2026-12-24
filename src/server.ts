@@ -13,6 +13,10 @@ const app = express();
 const port = Number(process.env.PORT ?? 3000);
 const evalEnabled = process.env.ENABLE_EVAL_ACTORS === "true";
 const mockPaymentsEnabled = process.env.ENABLE_MOCK_PAYMENTS === "true";
+const apiRateLimitPerMinute = Number(process.env.API_RATE_LIMIT_PER_MINUTE ?? 6000);
+if (!Number.isInteger(apiRateLimitPerMinute) || apiRateLimitPerMinute < 1 || apiRateLimitPerMinute > 100_000) {
+  throw new Error("API_RATE_LIMIT_PER_MINUTE must be an integer between 1 and 100000.");
+}
 const webhookSecret = process.env.PAYMENT_WEBHOOK_SECRET ?? "whsec_aiopen_r2_test";
 if (process.env.NODE_ENV === "production" && !process.env.JWT_SECRET) {
   throw new Error("JWT_SECRET must be configured in production.");
@@ -22,7 +26,7 @@ app.use(express.json({
   verify: (req, _res, buffer) => { (req as Request & { rawBody?: Buffer }).rawBody = Buffer.from(buffer); },
 }));
 app.use((_req, _res, next) => { void databaseReady.then(() => next(), next); });
-app.use("/api", rateLimit("api", 3000, 60_000));
+app.use("/api", rateLimit("api", apiRateLimitPerMinute, 60_000));
 
 const schemas = {
   coordinates: z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180) }),

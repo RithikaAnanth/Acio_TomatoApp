@@ -6,7 +6,7 @@ type Order = { id: string; total: number };
 type RiderOffer = { offer_id: string; order_id: string };
 
 const MAX_ERRORS_TO_PRINT = 20;
-const OFFER_POLL_INTERVAL_MS = 10_000;
+const OFFER_POLL_INTERVAL_MS = 5_000;
 
 class Semaphore {
   private active = 0;
@@ -133,6 +133,8 @@ async function main(): Promise<void> {
   let riders: Actor[] = [];
   let orderProductionDone = false;
   let productionFinishedAt = 0;
+  const readyOrderIds = new Set<string>();
+  const ordersInProgress = new Set<string>();
   const deliveredOrderIds = new Set<string>();
 
   const stop = () => {
@@ -294,6 +296,7 @@ async function main(): Promise<void> {
           const restaurantToken = restaurant.token;
           await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "ACCEPTED" }, restaurantToken);
           await callApi("POST", `/api/orders/${encodeURIComponent(order.id)}/status`, { status: "READY" }, restaurantToken);
+          readyOrderIds.add(order.id);
           stats.completedOrders++;
           orderDurations.push(Date.now() - orderStartedAt);
         } catch (error) {
@@ -343,8 +346,10 @@ async function main(): Promise<void> {
           }
 
           await Promise.all(Array.from(pendingOffers.values(), async group => {
-            const orderIds = [...group.orderIds].filter(orderId => !deliveredOrderIds.has(orderId));
-            if (orderIds.length === 0) return;
+            const orderIds = [...group.orderIds];
+            if (orderIds.length === 0 || orderIds.some(orderId =>
+              !readyOrderIds.has(orderId) || deliveredOrderIds.has(orderId) || ordersInProgress.has(orderId))) return;
+            orderIds.forEach(orderId => ordersInProgress.add(orderId));
             try {
               await callApi(
                 "POST",
@@ -352,6 +357,7 @@ async function main(): Promise<void> {
                 undefined,
                 group.rider.token,
               );
+              stats.assignedOrders += orderIds.length;
               for (const orderId of orderIds) {
                 await callApi(
                   "POST", `/api/orders/${encodeURIComponent(orderId)}/status`, { status: "PICKED_UP" }, group.rider.token,
@@ -360,11 +366,12 @@ async function main(): Promise<void> {
                   "POST", `/api/orders/${encodeURIComponent(orderId)}/status`, { status: "DELIVERED" }, group.rider.token,
                 );
                 deliveredOrderIds.add(orderId);
-                stats.assignedOrders++;
                 stats.deliveredOrders++;
               }
             } catch (error) {
               recordError(`accept offer ${group.offerId}`, error);
+            } finally {
+              orderIds.forEach(orderId => ordersInProgress.delete(orderId));
             }
           }));
           await new Promise(resolve => setTimeout(resolve, OFFER_POLL_INTERVAL_MS));

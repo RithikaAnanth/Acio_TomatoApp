@@ -39,6 +39,7 @@ The API listens on port `3000`; set `PORT` to change it. SQLite is the default w
    ```
 
    Set a strong `POSTGRES_PASSWORD` and `JWT_SECRET`. Keep `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test` for the evaluation webhook; use a different secret for a real deployment. For local evaluation, keep `ENABLE_EVAL_ACTORS=true` and `ENABLE_MOCK_PAYMENTS=true`; set both to `false` in production.
+   `API_RATE_LIMIT_PER_MINUTE` defaults to `6000` requests per client IP and can be tuned for the expected traffic behind your proxy or NAT.
 
 3. Build and start the application and its dependencies:
 
@@ -209,7 +210,7 @@ $env:SIMULATE_RIDER_ACCEPTANCE = "true"
 npm run simulate
 ```
 
-Local Postgres/PostGIS + Redis verification of that workload completed 300/300 order workflows in 118.85 seconds: 5,401 successful API calls, 300 accepted assignments and deliveries, no duplicate accepted-order assignments, no dispatch retries, and 98 ms p95 READY-to-offer latency. This is a short local benchmark, not a production capacity guarantee.
+An isolated Postgres/PostGIS + Redis verification of that workload completed 300/300 order workflows in 111.34 seconds: 5,899 successful API requests, zero failed requests, and 300 assignments and deliveries. This is a short local benchmark, not a production capacity guarantee. The simulator limits offer acceptance to orders created and readied by that run; use a fresh database when comparing runs so historical orders do not affect dispatch.
 
 The PostgreSQL dispatch worker uses `DISPATCH_WORKERS` independent queue consumers (default 4; allowed 1–32), claims jobs with `SKIP LOCKED`, and polls every 100 ms. Tune worker count alongside `DATABASE_POOL_SIZE` and the database instance size; the worker setting is not a substitute for measuring production peak traffic.
 
