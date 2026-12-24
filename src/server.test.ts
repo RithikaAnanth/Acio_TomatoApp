@@ -152,7 +152,10 @@ test("payment gating, idempotency, and concurrent offer acceptance preserve sing
   assert.equal(trackResponse.status, 200);
   const reader = trackResponse.body!.getReader();
   const decoder = new TextDecoder();
-  assert.match(decoder.decode((await reader.read()).value), /event: snapshot/);
+  const snapshotFrame = decoder.decode((await reader.read()).value);
+  assert.match(snapshotFrame, /event: snapshot/);
+  const snapshotData = JSON.parse(snapshotFrame.split("data: ")[1]) as { eta_minutes: number };
+  assert.ok(Number.isFinite(snapshotData.eta_minutes));
   const assignedRider = actors.riders.find(candidate => candidate.id === assignedRiderId)!;
   const moved = await request(`/api/riders/${assignedRider.id}/location`, {
     method: "POST", headers: { authorization: `Bearer ${assignedRider.token}`, "content-type": "application/json" },
@@ -163,7 +166,10 @@ test("payment gating, idempotency, and concurrent offer acceptance preserve sing
     reader.read(),
     new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("Timed out waiting for live rider location.")), 2000)),
   ]);
-  assert.match(decoder.decode(liveEvent.value), /event: rider\.location/);
+  const locationFrame = decoder.decode(liveEvent.value);
+  assert.match(locationFrame, /event: rider\.location/);
+  const locationData = JSON.parse(locationFrame.split("data: ")[1]) as { eta_minutes: number };
+  assert.ok(locationData.eta_minutes < snapshotData.eta_minutes, "ETA should decrease as the rider moves closer.");
   tracker.abort();
 
   const secondCreated = await request("/api/orders", {

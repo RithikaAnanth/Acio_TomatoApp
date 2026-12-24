@@ -752,7 +752,7 @@ const openApi = {
             required: ["lat", "lng"],
             properties: { lat: { type: "number" }, lng: { type: "number" } },
           },
-          eta_minutes: { type: "integer", nullable: true, minimum: 1 },
+          eta_minutes: { type: "integer", nullable: true, minimum: 1, description: "Road-adjusted straight-line estimate; recalculated on rider-location pings." },
           created_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
           updated_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
         },
@@ -859,7 +859,7 @@ const openApi = {
           lat: { type: "number", minimum: -90, maximum: 90 },
           lng: { type: "number", minimum: -180, maximum: 180 },
           recorded_at: { type: "integer", format: "int64", description: "Unix timestamp in milliseconds." },
-          eta_minutes: { type: "integer", nullable: true, minimum: 1 },
+          eta_minutes: { type: "integer", nullable: true, minimum: 1, description: "Road-adjusted straight-line estimate at this rider location." },
         },
       },
       RiderAssignedEventPayload: {

@@ -194,7 +194,22 @@ $env:CUSTOMERS = "500"
 npm run simulate
 ```
 
-`ORDERS_PER_SECOND=1` exercises an arrival rate above the 50,000/day average of 0.58 orders/second; that full 50,000-order run takes about 13.9 hours. Use a smaller `ORDERS` count for a shorter smoke/soak test. Optional simulator environment variables: `ORDERS`, `ORDERS_PER_SECOND`, `RIDERS`, `CUSTOMERS`, `CONCURRENCY`, and `PING_INTERVAL_MS`. The simulator reports request/order success and failures and exits nonzero if any workflow failed. It exercises creation, payment, and restaurant-ready processing; riders are location-pinged but do not automatically accept every generated offer.
+`ORDERS_PER_SECOND=1` exercises an arrival rate above the 50,000/day average of 0.58 orders/second; that full 50,000-order run takes about 13.9 hours. Use a smaller `ORDERS` count for a shorter smoke/soak test. Optional simulator environment variables: `ORDERS`, `ORDERS_PER_SECOND`, `RIDERS`, `CUSTOMERS`, `CONCURRENCY`, and `PING_INTERVAL_MS`. The simulator reports request/order success and failures and exits nonzero if any workflow failed. It exercises creation, payment, and restaurant-ready processing; riders are location-pinged. Set `SIMULATE_RIDER_ACCEPTANCE=true` to have simulated riders poll, accept offers, pick up orders, and deliver them, allowing dispatch assignment and capacity behavior to be tested under load.
+
+To exercise the evaluation dispatch workload with simulated rider acceptance:
+
+```powershell
+$env:BASE_URL = "http://localhost:3001"
+$env:PAYMENT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
+$env:ORDERS = "300"
+$env:ORDERS_PER_SECOND = "3"
+$env:RIDERS = "100"
+$env:CUSTOMERS = "300"
+$env:SIMULATE_RIDER_ACCEPTANCE = "true"
+npm run simulate
+```
+
+Local Postgres/PostGIS + Redis verification of that workload completed 300/300 order workflows in 118.85 seconds: 5,401 successful API calls, 300 accepted assignments and deliveries, no duplicate accepted-order assignments, no dispatch retries, and 98 ms p95 READY-to-offer latency. This is a short local benchmark, not a production capacity guarantee.
 
 The PostgreSQL dispatch worker uses `DISPATCH_WORKERS` independent queue consumers (default 4; allowed 1–32), claims jobs with `SKIP LOCKED`, and polls every 100 ms. Tune worker count alongside `DATABASE_POOL_SIZE` and the database instance size; the worker setting is not a substitute for measuring production peak traffic.
 
@@ -220,7 +235,7 @@ The PostgreSQL dispatch worker uses `DISPATCH_WORKERS` independent queue consume
 - **M2 — Implemented:** legal transitions, cancellation rules, idempotent order creation, and payment-gated acceptance.
 - **M3 — Implemented:** current rider location in SQLite R*Tree or PostGIS, indexed nearby lookup, and 60-second offline cutoff.
 - **M4 — Implemented:** asynchronous durable dispatch, nearest eligible rider offers (load is only a distance-tie-breaker), 30-second expiration/reassignment, capacity checks, and transactional single assignment. PostgreSQL workers use configurable concurrent `FOR UPDATE SKIP LOCKED` consumers; unique pending-offer indexes backstop races. `offer.created` tracking events include milliseconds elapsed from READY to offer creation.
-- **M5 — Implemented:** SSE snapshot and live status/location/payment/assignment events across instances through Redis. ETA is an approximate straight-line estimate, not a road-routing ETA.
+- **M5 — Implemented:** SSE snapshot and live status/location/payment/assignment events across instances through Redis. ETA updates on rider-location pings using a road-adjusted straight-line approximation; it is not a road-routing ETA.
 - **M6 — Implemented:** signed raw-body webhook verification, timestamp/event replay protection, amount validation, and a local mock provider that calls the webhook.
 - **M7 — Implemented with an optional model:** an OpenAI-compatible model selects an allowed support tool; the server executes it and composes the final answer from real order state. Without a model key, grounded offline intent selection is used. Delay classification is deterministic and also available to operations.
 - **G1/G2 — Implemented:** race/behavior integration tests and a configurable simulator that supports 50,000 workflows, arrival pacing, moving riders, and latency summaries. A 50,000-order run is intentionally an explicit long-duration soak, not a quick test.

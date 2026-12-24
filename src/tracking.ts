@@ -2,6 +2,12 @@ import { afterCommit, query } from "./db";
 import { broadcastOrder, subscribeOrder } from "./redis";
 
 type Listener = (event: { type: string; data: unknown }) => void;
+const ETA_SPEED_KM_PER_MINUTE = 0.35;
+const STRAIGHT_LINE_ROUTE_ADJUSTMENT = 1.25;
+
+function estimateTravelMinutes(straightLineDistanceKm: number): number {
+  return Math.max(1, Math.ceil(straightLineDistanceKm * STRAIGHT_LINE_ROUTE_ADJUSTMENT / ETA_SPEED_KM_PER_MINUTE));
+}
 
 export async function publish(orderId: string, type: string, data: unknown, persist = true): Promise<void> {
   if (persist) {
@@ -37,12 +43,12 @@ export async function getOrderView(orderId: string) {
   let etaMinutes: number | null = null;
   if (typeof order.rider_lat === "number" && typeof order.rider_lng === "number") {
     const distance = distanceKm(order.rider_lat, order.rider_lng, order.delivery_lat as number, order.delivery_lng as number);
-    etaMinutes = Math.max(1, Math.ceil(distance / 0.35));
+    etaMinutes = estimateTravelMinutes(distance);
   } else if (order.status === "ACCEPTED" || order.status === "PLACED") {
-    etaMinutes = Math.max(1, Math.ceil(distanceKm(
+    etaMinutes = estimateTravelMinutes(distanceKm(
       order.restaurant_lat as number, order.restaurant_lng as number,
       order.delivery_lat as number, order.delivery_lng as number,
-    ) / 0.35));
+    ));
   }
   return {
     id: order.id,

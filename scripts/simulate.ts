@@ -3,8 +3,10 @@ import { createHmac, randomUUID } from "node:crypto";
 type Actor = { id: string; token: string };
 type Actors = { riders: Actor[]; restaurants: Actor[]; customers: Actor[] };
 type Order = { id: string; total: number };
+type RiderOffer = { offer_id: string; order_id: string };
 
 const MAX_ERRORS_TO_PRINT = 20;
+const OFFER_POLL_INTERVAL_MS = 10_000;
 
 class Semaphore {
   private active = 0;
@@ -63,6 +65,13 @@ function readConfig() {
   const ordersPerSecond = process.env.ORDERS_PER_SECOND === undefined
     ? undefined
     : positiveInt("ORDERS_PER_SECOND", process.env.ORDERS_PER_SECOND, 1, 100);
+  const simulateRiderAcceptanceValue = process.env.SIMULATE_RIDER_ACCEPTANCE;
+  if (simulateRiderAcceptanceValue !== undefined
+    && simulateRiderAcceptanceValue !== "true"
+    && simulateRiderAcceptanceValue !== "false") {
+    throw new Error("SIMULATE_RIDER_ACCEPTANCE must be true or false.");
+  }
+  const simulateRiderAcceptance = simulateRiderAcceptanceValue === "true";
   return {
     baseUrl: parsedUrl.origin,
     webhookSecret,
@@ -72,10 +81,20 @@ function readConfig() {
     concurrency: positiveInt("CONCURRENCY", process.env.CONCURRENCY, 4, 20),
     pingIntervalMs: positiveInt("PING_INTERVAL_MS", process.env.PING_INTERVAL_MS, 5_000, 300_000),
     ordersPerSecond,
+    simulateRiderAcceptance,
   };
 }
 
-const stats = { requests: 0, succeeded: 0, failed: 0, errors: 0, completedOrders: 0, failedOrders: 0 };
+const stats = {
+  requests: 0,
+  succeeded: 0,
+  failed: 0,
+  errors: 0,
+  completedOrders: 0,
+  failedOrders: 0,
+  assignedOrders: 0,
+  deliveredOrders: 0,
+};
 const errorDetails: string[] = [];
 const requestDurations: number[] = [];
 const orderDurations: number[] = [];
@@ -112,6 +131,9 @@ async function main(): Promise<void> {
   let locationTick = 0;
   let center = { lat: 40.7128, lng: -74.006 };
   let riders: Actor[] = [];
+  let orderProductionDone = false;
+  let productionFinishedAt = 0;
+  const deliveredOrderIds = new Set<string>();
 
   const stop = () => {
     interrupted = true;
@@ -281,7 +303,77 @@ async function main(): Promise<void> {
       }
     };
 
-    await Promise.all(Array.from({ length: workerCount }, () => orderWorker()));
+    const produceOrders = Promise.all(Array.from({ length: workerCount }, () => orderWorker())).then(() => {
+      orderProductionDone = true;
+      productionFinishedAt = Date.now();
+    });
+    if (config.simulateRiderAcceptance) {
+      const acceptOffers = async () => {
+        while (!orderProductionDone || deliveredOrderIds.size < stats.completedOrders) {
+          if (orderProductionDone && Date.now() - productionFinishedAt > 120_000) {
+            recordError("rider acceptance", new Error(
+              `Timed out after accepting and delivering ${deliveredOrderIds.size} of ${stats.completedOrders} ready orders.`,
+            ));
+            return;
+          }
+
+          const pendingOffers = new Map<string, { rider: Actor; offerId: string; orderIds: Set<string> }>();
+          await Promise.all(riders.map(async rider => {
+            try {
+              const result = await callApi<{ offers: RiderOffer[] }>(
+                "GET", `/api/riders/${encodeURIComponent(rider.id)}/offers`, undefined, rider.token,
+              );
+              for (const offer of result.offers ?? []) {
+                const key = `${rider.id}:${offer.offer_id}`;
+                let group = pendingOffers.get(key);
+                if (!group) {
+                  group = { rider, offerId: offer.offer_id, orderIds: new Set() };
+                  pendingOffers.set(key, group);
+                }
+                group.orderIds.add(offer.order_id);
+              }
+            } catch (error) {
+              recordError(`offers for rider ${rider.id}`, error);
+            }
+          }));
+
+          if (pendingOffers.size === 0) {
+            await new Promise(resolve => setTimeout(resolve, OFFER_POLL_INTERVAL_MS));
+            continue;
+          }
+
+          await Promise.all(Array.from(pendingOffers.values(), async group => {
+            const orderIds = [...group.orderIds].filter(orderId => !deliveredOrderIds.has(orderId));
+            if (orderIds.length === 0) return;
+            try {
+              await callApi(
+                "POST",
+                `/api/riders/${encodeURIComponent(group.rider.id)}/offers/${encodeURIComponent(group.offerId)}/accept`,
+                undefined,
+                group.rider.token,
+              );
+              for (const orderId of orderIds) {
+                await callApi(
+                  "POST", `/api/orders/${encodeURIComponent(orderId)}/status`, { status: "PICKED_UP" }, group.rider.token,
+                );
+                await callApi(
+                  "POST", `/api/orders/${encodeURIComponent(orderId)}/status`, { status: "DELIVERED" }, group.rider.token,
+                );
+                deliveredOrderIds.add(orderId);
+                stats.assignedOrders++;
+                stats.deliveredOrders++;
+              }
+            } catch (error) {
+              recordError(`accept offer ${group.offerId}`, error);
+            }
+          }));
+          await new Promise(resolve => setTimeout(resolve, OFFER_POLL_INTERVAL_MS));
+        }
+      };
+      await Promise.all([produceOrders, acceptOffers()]);
+    } else {
+      await produceOrders;
+    }
   } catch (error) {
     recordError("setup", error);
   } finally {
@@ -302,6 +394,9 @@ async function main(): Promise<void> {
     console.log(`Completed workflow rate: ${(stats.completedOrders / durationSeconds).toFixed(2)} orders/second`);
     console.log(`Successful workflow latency: p50 ${percentile(orderDurations, 0.5)}ms; p95 ${percentile(orderDurations, 0.95)}ms`);
     console.log(`API request latency: p50 ${percentile(requestDurations, 0.5)}ms; p95 ${percentile(requestDurations, 0.95)}ms`);
+    if (config.simulateRiderAcceptance) {
+      console.log(`Rider assignments: ${stats.assignedOrders}; delivered: ${stats.deliveredOrders}`);
+    }
   }
   if (errorDetails.length) {
     console.error("Errors:");
