@@ -8,6 +8,36 @@ Tomato Live is a Node.js/TypeScript API for order creation, payment-gated state 
 - Docker Desktop with the Linux container engine running for the PostgreSQL/Redis Compose deployment
 - Optional: an OpenAI-compatible API key for model-assisted support. The app does not need a model key to run.
 
+## Test logins
+
+There are no fixed passwords or seeded customer/rider/restaurant accounts. Use one of these supported account flows:
+
+- **Evaluation actors:** with `ENABLE_EVAL_ACTORS=true`, `POST /api/eval/actors` creates temporary customers, restaurants, and riders and returns a JWT for each actor. The actors in the smoke test below are ephemeral and use generated IDs.
+- **Customer registration:** `POST /api/auth/register` accepts an email and a password of at least 10 characters, then returns a customer JWT.
+- **Admin bootstrap:** set `ADMIN_EMAIL` and `ADMIN_PASSWORD` before startup. The app creates the admin once and the account can sign in with `POST /api/auth/login`.
+- **Admin-created restaurant/rider:** an admin can call `POST /api/admin/actors` with `role`, optional credentials, and rider capacity/location values. The response includes a usable JWT.
+
+Example customer registration and login:
+
+```powershell
+$hostPort = if ($env:HOST_PORT) { $env:HOST_PORT } else { "3000" }
+$apiBase = "http://localhost:$hostPort"
+$credentials = @{ email = "test.customer@example.com"; password = "test-password-123" } | ConvertTo-Json
+
+$registered = Invoke-RestMethod `
+  -Uri "$apiBase/api/auth/register" `
+  -Method Post -ContentType "application/json" -Body $credentials
+$customerToken = $registered.token
+
+# Registering already creates the customer; login is also available for later sessions.
+$login = Invoke-RestMethod `
+  -Uri "$apiBase/api/auth/login" `
+  -Method Post -ContentType "application/json" -Body $credentials
+$customerToken = $login.token
+```
+
+For evaluation, do not reuse a test database when capacity or dispatch isolation matters. The `/api/eval/actors` endpoint is disabled unless explicitly enabled and should remain disabled in production.
+
 ## Run locally with SQLite
 
 This mode needs Node/npm but not Docker, PostgreSQL, or Redis. It is intended for local development and single-process testing.
@@ -229,6 +259,15 @@ The PostgreSQL dispatch worker uses `DISPATCH_WORKERS` independent queue consume
 | [src/server.test.ts](./src/server.test.ts) | End-to-end tests for dispatch races, state/payment validation, batching, SSE, support, and rate limits. | G1 |
 | [scripts/simulate.ts](./scripts/simulate.ts) | Configurable 200-order/100-rider traffic and location-ping simulator. | G2 |
 | [compose.yaml](./compose.yaml), [Dockerfile](./Dockerfile), [.env.example](./.env.example) | Local multi-service deployment and configuration template. | Deployability |
+
+## AI usage log
+
+This project uses AI assistance during development and keeps AI-related runtime behavior optional and constrained. The support model never reads or writes order state directly: it may select a predefined tool, while the application performs the database lookup and builds the answer.
+
+| Date | Tool/assistant | Usage | Outcome |
+|---|---|---|---|
+| 2026-12-26 | GitHub Copilot / Copilot SDK in VS Code | README and environment-template audit; documentation of setup, test logins, feature status, and AI usage | README and `.env.example` updated and included in repository documentation |
+| 2026-12-26 | OpenAI-compatible support adapter (optional application feature) | Customer support question intent/tool selection via `SUPPORT_AI_API_KEY`, `SUPPORT_AI_BASE_URL`, and `SUPPORT_AI_MODEL` | Implemented; server-side tools remain authoritative and an offline grounded fallback is used when no key is configured |
 
 ### Core requirement status
 
